@@ -9,6 +9,7 @@
  * @brief
  */
 #include "Highs.h"
+#include "../../../ftran_u.h"
 
 #include <algorithm>
 #include <cassert>
@@ -49,7 +50,7 @@ HighsInt highsVersionPatch() { return HIGHS_VERSION_PATCH; }
 const char* highsGithash() { return HIGHS_GITHASH; }
 const char* highsCompilationDate() { return "deprecated"; }
 
-Highs::Highs() : callback_(this) {}
+Highs::Highs() : callback_(this) { ftran_u_init(); }
 
 std::string Highs::getThirdPartyNotice() const {
   return HighsExternalApi::getThirdPartyNotice<HighsExtras::all>();

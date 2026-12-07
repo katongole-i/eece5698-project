@@ -28,6 +28,8 @@ using std::max;
 // using std::min;
 using std::vector;
 
+extern int next_factor_id;
+
 const HighsInt kBuildKernelReturnTimeout = -1;
 
 struct InvertibleRepresentation {
@@ -129,6 +131,7 @@ class HFactor {
         update_method(0),
         build_timer_(nullptr),
         nwork(0),
+        factor_id(++next_factor_id),
         u_merit_x(0),
         // clang-format off
         u_total_x(0) {};
@@ -365,7 +368,7 @@ class HFactor {
     bool log_to_console;
     HighsInt log_dev_level;
   };
-  std::unique_ptr<LogData> log_data;
+  std::unique_ptr<LogData> log_data{new LogData()};
   HighsLogOptions log_options;
 
   bool use_original_HFactor_logic;
@@ -433,6 +436,9 @@ class HFactor {
   vector<double> lr_value;
 
   // Factor U
+  void ftranUChanged();
+  int factor_id;
+  mutable bool ftran_u_dirty = true;
   vector<HighsInt> u_pivot_lookup;
   vector<HighsInt> u_pivot_index;
   vector<double> u_pivot_value;

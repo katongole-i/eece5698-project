@@ -9,6 +9,7 @@
  * @brief HiGHS main
  */
 #include <cstdio>  // For fclose
+#include <exception>
 
 #include "Highs.h"
 #include "HighsRuntimeOptions.h"
@@ -136,8 +137,12 @@ int main(int argc, char** argv) {
     return runHighsReturn(highs, status);
   }
   // Solve the model
-  HighsStatus run_status = highs.run();
-  if (run_status == HighsStatus::kError) runHighsReturn(highs, run_status);
+  HighsStatus run_status = HighsStatus::kError;
+  try {
+    run_status = highs.run();
+  } catch (const std::exception& error) {
+    highsLogUser(log_options, HighsLogType::kError, "%s\n", error.what());
+  }
 
   // Shut down task executor for explicit release of memory.
   // Valgrind still reachable otherwise.

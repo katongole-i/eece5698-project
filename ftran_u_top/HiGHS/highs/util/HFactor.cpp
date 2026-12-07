@@ -13,6 +13,7 @@
 
 #include <cassert>
 #include <iostream>
+#include <unordered_map>
 
 #include "../extern/pdqsort/pdqsort.h"
 #include "lp_data/HConst.h"
@@ -30,6 +31,8 @@ using std::fill_n;
 using std::make_pair;
 using std::min;
 using std::pair;
+
+int next_factor_id = 0;
 
 extern bool ftran_u_use_hw;
 
@@ -222,7 +225,10 @@ void HFactor::setupGeneral(
       max(kMinPivotTolerance, min(pivot_tolerance_, kMaxPivotTolerance));
   highs_debug_level = highs_debug_level_;
   time_limit_ = kHighsInf;
-  log_data = decltype(log_data)(new LogData());
+  if (!log_data) {  // Reusing a moved-from HFactor: its ID moved with the basis.
+    log_data.reset(new LogData());
+    factor_id = ++next_factor_id;
+  }
   log_options.output_flag = &log_data->output_flag;
   log_options.log_to_console = &log_data->log_to_console;
   log_options.log_dev_level = &log_data->log_dev_level;
@@ -1500,6 +1506,7 @@ void HFactor::buildFinish() {
     // Add cost of buildFinish to build_synthetic_tick
     build_synthetic_tick += num_row * 80 + (LcountX + u_countX) * 60;
   }
+  ftranUChanged();
 }
 
 void HFactor::zeroCol(const HighsInt jCol) {
@@ -1673,12 +1680,7 @@ void HFactor::ftranUHWHelper(HVector& rhs, double expected_density, double curre
   // Transform
   HighsInt u_pivot_count = u_pivot_index.size();
 
-  /*    == Pre Compute Blocks ==
-    In the final HW implementation, blocks without data dependencies will be streamed to the FPGA to be computed
-    independently. The below pre-computation uses the pivotRow as well as start and end values to identify which
-    of the previous indices it has conflict with. If there is a conflict, or the block limit is reached, a 
-    new block is started.
-  */
+  //    == Pre Compute Blocks ==
   int block_count = 0;
   int block_len = 8;
   std::unordered_map<HighsInt, int> row_blocks;
@@ -1712,19 +1714,7 @@ void HFactor::ftranUHWHelper(HVector& rhs, double expected_density, double curre
   assert(u_pivot_value.size() <= FTRAN_U_BUFFER_SIZE && "U_PIVOT_VALUE");
   assert(rhs.array.size() <= FTRAN_U_BUFFER_SIZE && "RHS_ARRAY");
   assert(rhs.index.size() <= FTRAN_U_BUFFER_SIZE && "RHS_INDEX");
-#ifdef FTRAN_U_XRT
-  ftran_u_xrt(u_start, u_end, u_index, u_value, u_pivot_index.data(), u_pivot_count, this->u_index.size(), u_pivot_value.data(), blocks, block_count, rhs_array, rhs_index, num_row, rhs_count, rhs_synthetic_tick);
-#else
-  ftran_u_hw(FTRAN_U_LOAD, u_start, u_end, u_index, u_value, u_pivot_index.data(), u_pivot_count, this->u_index.size(), nullptr, 0, 0, nullptr, nullptr, 0, 0, nullptr, nullptr);
-  HighsInt blockSum = 0;
-  for (HighsInt blockI = 0; blockI < block_count; blockI++) {
-    HighsInt block_start = u_pivot_count - blockSum - blocks[blockI];
-    int block_ticks;
-    ftran_u_hw(FTRAN_U_COMPUTE, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, u_pivot_value.data() + block_start, block_start, blocks[blockI], rhs_array, rhs_index, num_row, rhs_count, &rhs_count, &block_ticks);
-    rhs_synthetic_tick += block_ticks;
-    blockSum += blocks[blockI];
-  }
-#endif
+  ftran_u_xrt(u_start, u_end, u_index, u_value, u_pivot_index.data(), u_pivot_count, this->u_index.size(), u_pivot_value.data(), blocks, block_count, rhs_array, rhs_index, num_row, rhs_count, rhs_synthetic_tick, factor_id, ftran_u_dirty);
   // Save the count
   rhs.count = rhs_count;
   rhs.synthetic_tick +=
@@ -1818,9 +1808,10 @@ void HFactor::ftranU(HVector& rhs, const double expected_density,
   const double current_density = 1.0 * rhs.count * inv_num_row;
   const bool sparse_solve = rhs.count < 0 || current_density > kHyperCancel ||
                             expected_density > kHyperFtranU;
-  if (sparse_solve) {
-    if (ftran_u_use_hw) ftranUHWHelper(rhs, expected_density, current_density, factor_timer, factor_timer_clock_pointer);
-    else ftranUSW(rhs, expected_density, current_density, factor_timer, factor_timer_clock_pointer);
+  if (ftran_u_use_hw) {
+    ftranUHWHelper(rhs, expected_density, current_density, factor_timer, factor_timer_clock_pointer);
+  } else if (sparse_solve) {
+    ftranUSW(rhs, expected_density, current_density, factor_timer, factor_timer_clock_pointer);
   } else {
     HighsInt use_clock = -1;
     if (current_density < 5e-6)
@@ -2392,6 +2383,7 @@ void HFactor::updateCFT(HVector* aq, HVector* ep, HighsInt* iRow
   delete[] p_alpha;
   delete[] t_start;
   delete[] t_pivot;
+  ftranUChanged();
 }
 
 void HFactor::updateFT(HVector* aq, HVector* ep, HighsInt iRow
@@ -2509,6 +2501,7 @@ void HFactor::updateFT(HVector* aq, HVector* ep, HighsInt iRow
   //    // See if we want refactor
   //    if (u_total_x > u_merit_x && pf_pivot_index.size() > 100)
   //        *hint = 1;
+  ftranUChanged();
 }
 
 void HFactor::updatePF(HVector* aq, HighsInt iRow, HighsInt* hint) {
@@ -2661,6 +2654,7 @@ void HFactor::setInvert(const InvertibleRepresentation& invert) {
   this->pf_value = invert.pf_value;
   this->pf_pivot_index = invert.pf_pivot_index;
   this->pf_pivot_value = invert.pf_pivot_value;
+  ftranUChanged();
 }
 
 void InvertibleRepresentation::clear() {
