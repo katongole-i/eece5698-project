@@ -1682,29 +1682,31 @@ void HFactor::ftranUHWHelper(HVector& rhs, double expected_density, double curre
 
   //    == Pre Compute Blocks ==
   int block_count = 0;
-  int block_len = 8;
-  std::unordered_map<HighsInt, int> row_blocks;
   HighsInt blocks[u_pivot_count];
-  for (int i = 0; i < u_pivot_count; ++i) blocks[i]=0;
-  for (HighsInt i_logic = u_pivot_count - 1; i_logic >= 0; i_logic--) {
-    HighsInt pivotRow = u_pivot_index[i_logic];
-    HighsInt start = u_start[i_logic];
-    HighsInt end = u_end[i_logic];
-    bool hasOverlap = false;
-    if (pivotRow != -1) {
-      hasOverlap = row_blocks[pivotRow] == block_count + 1;
-      for (HighsInt k = start; k < end && !hasOverlap; ++k) hasOverlap = row_blocks[u_index[k]] == block_count + 1;
+  if (ftran_u_needs_blocks(factor_id, ftran_u_dirty)) {
+    int block_len = 8;
+    std::unordered_map<HighsInt, int> row_blocks;
+    for (int i = 0; i < u_pivot_count; ++i) blocks[i]=0;
+    for (HighsInt i_logic = u_pivot_count - 1; i_logic >= 0; i_logic--) {
+      HighsInt pivotRow = u_pivot_index[i_logic];
+      HighsInt start = u_start[i_logic];
+      HighsInt end = u_end[i_logic];
+      bool hasOverlap = false;
+      if (pivotRow != -1) {
+        hasOverlap = row_blocks[pivotRow] == block_count + 1;
+        for (HighsInt k = start; k < end && !hasOverlap; ++k) hasOverlap = row_blocks[u_index[k]] == block_count + 1;
+      }
+      if (hasOverlap || blocks[block_count] >= block_len) {
+        block_count++;
+      }
+      if (pivotRow != -1) {
+        row_blocks[pivotRow] = block_count + 1;
+        for (HighsInt k = start; k < end; ++k) row_blocks[u_index[k]] = block_count + 1;
+      }
+      blocks[block_count]++;
     }
-    if (hasOverlap || blocks[block_count] >= block_len) {
-      block_count++;
-    }
-    if (pivotRow != -1) {
-      row_blocks[pivotRow] = block_count + 1;
-      for (HighsInt k = start; k < end; ++k) row_blocks[u_index[k]] = block_count + 1;
-    }
-    blocks[block_count]++;
+    block_count++;
   }
-  block_count++;
 
   assert(this->u_start.size() <= FTRAN_U_BUFFER_SIZE && "U_START");
   assert(this->u_last_p.size() <= FTRAN_U_BUFFER_SIZE && "U_LAST_P");

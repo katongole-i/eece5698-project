@@ -1,9 +1,11 @@
 #include "ftran_u.h"
 #include "util/HFactor.h"
 
+#include <math.h>
+#include <string.h>
 #include <stdexcept>
 
-const bool ftran_u_eager_sync = true;
+const bool ftran_u_eager_sync = false;
 
 #ifdef FTRAN_U_XRT
 #include <cstdlib>
@@ -15,24 +17,11 @@ const bool ftran_u_eager_sync = true;
 
 bool ftran_u_use_hw = std::getenv("FTRAN_U_XCLBIN") != nullptr;
 
-template <typename T>
-static void upload(xrt::bo& buffer, const T* data, size_t count) {
-  if (!count) return;
-  buffer.write(data, count * sizeof(T), 0);
-  buffer.sync(XCL_BO_SYNC_BO_TO_DEVICE, count * sizeof(T), 0);
-}
-
-template <typename T>
-static void download(xrt::bo& buffer, T* data, size_t count) {
-  if (!count) return;
-  buffer.sync(XCL_BO_SYNC_BO_FROM_DEVICE, count * sizeof(T), 0);
-  buffer.read(data, count * sizeof(T), 0);
-}
-
 xrt::kernel ftran_kernel;
 xrt::run ftran_run;
-xrt::bo starts_bo, ends_bo, indices_bo, values_bo, pivot_indices_bo;
-xrt::bo pivots_bo, rhs_bo, rhs_index_bo;
+xrt::bo factor_bo, rhs_bo;
+FtranUWord* factor_words;
+FtranUWord* rhs_words;
 std::shared_future<void> pending_preload;
 xrt::queue preload_queue;
 
@@ -40,18 +29,14 @@ static void ftran_u_shutdown() {
   // Destroy the queue before its worker can outlive the run or buffers.
   xrt::queue{std::move(preload_queue)};
   ftran_run = {};
-  starts_bo = {};
-  ends_bo = {};
-  indices_bo = {};
-  values_bo = {};
-  pivot_indices_bo = {};
-  pivots_bo = {};
+  factor_bo = {};
   rhs_bo = {};
-  rhs_index_bo = {};
   ftran_kernel = {};
 }
 #else
 extern bool ftran_u_use_hw;
+FtranUWord factor_words[FTRAN_U_FACTOR_WORDS];
+FtranUWord rhs_words[FTRAN_U_RHS_WORDS];
 #endif
 
 bool ftran_u_initialized = false;
@@ -62,60 +47,67 @@ void ftran_u_init() {
   xrt::device device(0);
   xrt::kernel kernel(device, device.load_xclbin(std::getenv("FTRAN_U_XCLBIN")),
                      "ftran_u_hw", xrt::kernel::cu_access_mode::exclusive);
-  const size_t int_bytes = FTRAN_U_BUFFER_SIZE * sizeof(int);
-  const size_t double_bytes = FTRAN_U_BUFFER_SIZE * sizeof(double);
-  xrt::bo starts(device, int_bytes, kernel.group_id(1));
-  xrt::bo ends(device, int_bytes, kernel.group_id(2));
-  xrt::bo indices(device, int_bytes, kernel.group_id(3));
-  xrt::bo values(device, double_bytes, kernel.group_id(4));
-  xrt::bo pivot_indices(device, int_bytes, kernel.group_id(5));
-  xrt::bo pivots(device, FTRAN_U_BLOCK_SIZE * sizeof(double), kernel.group_id(8));
-  xrt::bo rhs(device, double_bytes, kernel.group_id(11));
-  xrt::bo rhs_index(device, int_bytes, kernel.group_id(12));
+  xrt::bo factor(device, FTRAN_U_FACTOR_WORDS * sizeof(FtranUWord), kernel.group_id(1));
+  xrt::bo rhs(device, FTRAN_U_RHS_WORDS * sizeof(FtranUWord), kernel.group_id(4));
   // XRT's context manager must still be alive when the kernel is released.
   if (std::atexit(ftran_u_shutdown) != 0)
     throw std::runtime_error("Could not register FTRAN U shutdown");
   ftran_kernel = kernel;
-  starts_bo = starts;
-  ends_bo = ends;
-  indices_bo = indices;
-  values_bo = values;
-  pivot_indices_bo = pivot_indices;
-  pivots_bo = pivots;
+  factor_bo = factor;
+  factor_words = factor_bo.map<FtranUWord*>();
   rhs_bo = rhs;
-  rhs_index_bo = rhs_index;
+  rhs_words = rhs_bo.map<FtranUWord*>();
 #endif
   ftran_u_initialized = true;
 }
 
 int last_synced_id = 0;
+bool blocks_synced = false;
+
+bool ftran_u_needs_blocks(int factor_id, bool dirty) {
+#ifdef FTRAN_U_XRT
+  // A queued factor load invalidates the block lengths.
+  if (pending_preload.valid()) return true;
+#endif
+  return dirty || last_synced_id != factor_id || !blocks_synced;
+}
 
 static void check_factor_size(size_t column_count, size_t entry_count) {
   if (column_count > FTRAN_U_BUFFER_SIZE || entry_count > FTRAN_U_BUFFER_SIZE)
     throw std::length_error("FTRAN U exceeds FPGA buffer capacity");
 }
 
+static size_t pack(FtranUWord* dest, const void* data, size_t bytes) {
+  if (!bytes) return 0;
+  size_t words = (bytes + sizeof(*dest) - 1) / sizeof(*dest);
+  if (bytes % sizeof(*dest)) memset(dest + words - 1, 0, sizeof(*dest));
+  memcpy(dest, data, bytes);
+  return words;
+}
+
 static void load_factor(const int* u_start, const int* u_end, const int* u_index,
                         const double* u_value, const int* u_pivot_index,
-                        int column_count, int entry_count, int factor_id) {
+                        const double* u_pivot_value, int column_count,
+                        int entry_count, int factor_id) {
+  check_factor_size(column_count, entry_count);
   last_synced_id = 0;
+  size_t pos = pack(factor_words, u_start, column_count * sizeof(int));
+  pos += pack(factor_words + pos, u_end, column_count * sizeof(int));
+  pos += pack(factor_words + pos, u_index, entry_count * sizeof(int));
+  pos += pack(factor_words + pos, u_value, entry_count * sizeof(double));
+  pos += pack(factor_words + pos, u_pivot_index, column_count * sizeof(int));
+  pos += pack(factor_words + pos, u_pivot_value, column_count * sizeof(double));
 #ifdef FTRAN_U_XRT
-  upload(starts_bo, u_start, column_count);
-  upload(ends_bo, u_end, column_count);
-  upload(indices_bo, u_index, entry_count);
-  upload(values_bo, u_value, entry_count);
-  upload(pivot_indices_bo, u_pivot_index, column_count);
-  ftran_run = ftran_kernel(FTRAN_U_LOAD, starts_bo, ends_bo, indices_bo,
-                           values_bo, pivot_indices_bo, column_count, entry_count,
-                           pivots_bo, 0, 0, rhs_bo, rhs_index_bo, 0, 0);
+  if (pos) factor_bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, pos * sizeof(*factor_words), 0);
+  ftran_run = ftran_kernel(FTRAN_U_LOAD, factor_bo, column_count, entry_count,
+                           rhs_bo, 0, 0);
   ftran_run.wait2();
 #else
-  check_factor_size(column_count, entry_count);
-  ftran_u_hw(FTRAN_U_LOAD, u_start, u_end, u_index, u_value, u_pivot_index,
-             column_count, entry_count, nullptr, 0, 0, nullptr, nullptr,
-             0, 0, nullptr, nullptr);
+  int unused_ticks = 0;
+  ftran_u_hw(FTRAN_U_LOAD, factor_words, column_count, entry_count, rhs_words, 0, 0, &unused_ticks);
 #endif
   last_synced_id = factor_id;
+  blocks_synced = false;
 }
 
 void HFactor::ftranUChanged() {
@@ -127,13 +119,14 @@ void HFactor::ftranUChanged() {
   ftran_u_init();
   pending_preload = preload_queue.enqueue(
       [starts = u_start, ends = u_last_p, indices = u_index, values = u_value,
-       pivots = u_pivot_index, id = factor_id] {
+       pivots = u_pivot_index, pivot_values = u_pivot_value, id = factor_id] {
         load_factor(starts.data(), ends.data(), indices.data(), values.data(),
-                    pivots.data(), pivots.size(), indices.size(), id);
+                    pivots.data(), pivot_values.data(), pivots.size(), indices.size(), id);
       });
 #else
   load_factor(u_start.data(), u_last_p.data(), u_index.data(), u_value.data(),
-              u_pivot_index.data(), u_pivot_index.size(), u_index.size(), factor_id);
+              u_pivot_index.data(), u_pivot_value.data(), u_pivot_index.size(),
+              u_index.size(), factor_id);
 #endif
   ftran_u_dirty = false;
 }
@@ -154,37 +147,43 @@ void ftran_u_xrt(const int* u_start, const int* u_end, const int* u_index, const
   // Another HFactor can displace this factor from the shared kernel.
   if (dirty || last_synced_id != factor_id) {
     load_factor(u_start, u_end, u_index, u_value, u_pivot_index,
-                column_count, entry_count, factor_id);
+                u_pivot_value, column_count, entry_count, factor_id);
     dirty = false;
   }
 
+  int blocks_to_load = blocks_synced ? 0 : block_count;
+  if (blocks_to_load) {
+    size_t words = pack(factor_words + FTRAN_U_BUFFER_SIZE, blocks, block_count * sizeof(int));
 #ifdef FTRAN_U_XRT
-  upload(rhs_bo, rhs_array, rhs_size);
-  ftran_run.set_arg(0, FTRAN_U_COMPUTE);
-  ftran_run.set_arg(13, rhs_size);
-  int block_start = column_count;
-  for (int i = 0; i < block_count; ++i) {
-    block_start -= blocks[i];
-    upload(pivots_bo, u_pivot_value + block_start, blocks[i]);
-    ftran_run.set_arg(9, block_start);
-    ftran_run.set_arg(10, blocks[i]);
-    ftran_run.set_arg(14, rhs_count);
-    ftran_run.start();
-    ftran_run.wait2();
-    rhs_count = ftran_kernel.read_register(ftran_kernel.offset(15));
-    if (rhs_count < 0 || rhs_count > rhs_size) throw std::runtime_error("Invalid RHS count from ftran_u_hw");
-    ticks += ftran_kernel.read_register(ftran_kernel.offset(16));
-  }
-  download(rhs_bo, rhs_array, rhs_size);
-  download(rhs_index_bo, rhs_index, rhs_count);
-#else
-  int blockSum = 0;
-  for (int blockI = 0; blockI < block_count; blockI++) {
-    int block_start = column_count - blockSum - blocks[blockI];
-    int block_ticks;
-    ftran_u_hw(FTRAN_U_COMPUTE, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, u_pivot_value + block_start, block_start, blocks[blockI], rhs_array, rhs_index, rhs_size, rhs_count, &rhs_count, &block_ticks);
-    ticks += block_ticks;
-    blockSum += blocks[blockI];
-  }
+    factor_bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, words * sizeof(FtranUWord),
+                   FTRAN_U_BUFFER_SIZE * sizeof(FtranUWord));
 #endif
+  }
+
+  size_t rhs_bytes = rhs_size * sizeof(double);
+  size_t words = pack(rhs_words, rhs_array, rhs_bytes);
+#ifdef FTRAN_U_XRT
+  rhs_bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, words * sizeof(*rhs_words), 0);
+  ftran_run.set_arg(0, FTRAN_U_COMPUTE);
+  ftran_run.set_arg(5, rhs_size);
+  ftran_run.set_arg(6, blocks_to_load);
+  ftran_run.start();
+  ftran_run.wait2();
+  ticks += ftran_kernel.read_register(ftran_kernel.offset(7));
+  rhs_bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE, rhs_bytes, 0);
+#else
+  int synthetic_ticks;
+  ftran_u_hw(FTRAN_U_COMPUTE, factor_words, column_count, entry_count, rhs_words,
+             rhs_size, blocks_to_load, &synthetic_ticks);
+  ticks += synthetic_ticks;
+#endif
+  blocks_synced = true;
+  memcpy(rhs_array, rhs_words, rhs_bytes);
+  rhs_count = 0;
+  for (int i = 0; i < rhs_size; ++i) {
+    if (fabs(rhs_array[i]) > kHighsTiny)
+      rhs_index[rhs_count++] = i;
+    else
+      rhs_array[i] = 0;
+  }
 }
